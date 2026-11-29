@@ -244,7 +244,7 @@
   "latency_threshold": 4.0,
   "max_sources_per_channel": 2,
   "min_height": 480,
-  "skip_ipv6": "auto",
+  "skip_ipv6": true,
   "probe_workers": 32,
   "ffprobe_workers": 16,
   "freeze_workers": 6,
