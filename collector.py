@@ -1,22 +1,71 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os
-import logging
+import hashlib
+import html
 import json
-import requests
+import logging
+import os
+import re
+import threading
 import time
-from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
+
+import requests
 
 logger = logging.getLogger("IPTV-Collector")
+
+_SCHEME_RE = re.compile(r"^(https?|rtmps?|rtsp)://", re.IGNORECASE)
+_MULTI_URL_SPLIT_RE = re.compile(r"(?:#|;)(?=(?:https?|rtmps?|rtsp)://)", re.IGNORECASE)
+
+
+def clean_stream_urls(raw_url):
+    """清洗并拆分直播源 URL：
+    - 拆分 `#` / `;` 拼接的多条 URL（如 `http://a.m3u8#http://b.m3u8`）
+    - 去除中文源常见的 `$线路标注` 后缀（如 `$江苏电信11`、`$LR•IPV4`）
+    - 去除末尾残留的 `#`、空白字符、引号
+    返回合法 URL 列表（保留顺序并去重）。
+    """
+    if not raw_url:
+        return []
+    raw = html.unescape(raw_url).strip().strip('"').strip("'")
+    if not raw:
+        return []
+
+    parts = _MULTI_URL_SPLIT_RE.split(raw)
+    cleaned = []
+    seen = set()
+    for part in parts:
+        u = part.strip()
+        # 去掉 $线路备注（仅在 scheme://host 之后截断）
+        if "$" in u:
+            u = u.split("$", 1)[0].strip()
+        # 去掉末尾多余的 #（无片段意义）
+        u = u.rstrip("#").strip()
+        if not u or not _SCHEME_RE.match(u):
+            continue
+        try:
+            parsed = urlparse(u)
+            if not parsed.hostname:
+                continue
+        except Exception:
+            continue
+        if u not in seen:
+            seen.add(u)
+            cleaned.append(u)
+    return cleaned
+
 
 class IPTVSourceCollector:
     def __init__(self, config):
         self.config = config
-        self.sources_dir = os.path.join(os.path.dirname(__file__), "data", "sources")
+        self.sources_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "sources")
         os.makedirs(self.sources_dir, exist_ok=True)
-        self.cache_meta_path = os.path.join(os.path.dirname(__file__), "data", "source_cache.json")
+        self.cache_meta_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "data", "source_cache.json"
+        )
+        self._cache_lock = threading.Lock()
         try:
             with open(self.cache_meta_path, encoding="utf-8") as f:
                 self._cache_meta = json.load(f)
@@ -24,170 +73,182 @@ class IPTVSourceCollector:
             self._cache_meta = {}
 
     def _save_cache_meta(self):
-        try:
-            with open(self.cache_meta_path, "w", encoding="utf-8") as f:
-                json.dump(self._cache_meta, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
-        
+        with self._cache_lock:
+            tmp_path = self.cache_meta_path + ".tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(self._cache_meta, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, self.cache_meta_path)
+            except Exception as e:
+                logger.warning(f"保存源缓存元数据失败: {e}")
+
     def collect(self):
         """收集所有配置的直播源"""
         logger.info("开始收集直播源...")
-        
         collected_files = []
-        
-        # 使用线程池并发下载
+
         with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {}
-            
-            for source_url in self.config["sources"]:
-                future = executor.submit(self._download_source, source_url)
-                futures[future] = source_url
-            
-            # 收集结果
-            for future in futures:
-                source_url = futures[future]
+            futures = {
+                executor.submit(self._download_source, source_url): source_url
+                for source_url in self.config["sources"]
+            }
+            for future, source_url in futures.items():
                 try:
                     result = future.result()
                     if result:
                         collected_files.append(result)
                 except Exception as e:
-                    logger.error(f"下载源失败: {source_url}, 错误: {str(e)}")
-        
-        logger.info(f"收集完成, 共 {len(collected_files)} 个文件")
+                    logger.error(f"下载源失败: {source_url}, 错误: {e}")
+
+        logger.info(f"收集完成, 共 {len(collected_files)}/{len(self.config['sources'])} 个文件")
         return collected_files
-    
+
+    def _fallback_cache(self, local_path, source_url, reason):
+        """下载偶发失败时复用近期本地缓存（7天内），避免单次网络抖动清空频道"""
+        if os.path.exists(local_path):
+            age_days = (time.time() - os.path.getmtime(local_path)) / 86400.0
+            if age_days <= 7 and os.path.getsize(local_path) > 32:
+                logger.warning(f"源下载异常({reason})，复用 {age_days:.1f} 天前缓存: {source_url}")
+                return local_path
+        return None
+
     def _download_source(self, source_url):
-        """下载单个源，返回本地文件路径或None"""
+        """下载单个源，返回本地文件路径或 None"""
+        filename = self._get_filename_from_url(source_url)
+        local_path = os.path.join(self.sources_dir, filename)
+
         try:
-            # 获取源文件名
-            filename = self._get_filename_from_url(source_url)
-            local_path = os.path.join(self.sources_dir, filename)
-            
-            # 下载源文件
             logger.info(f"下载源: {source_url}")
-            
             headers = {
                 "User-Agent": self.config.get("user_agent", "Mozilla/5.0"),
-                "Accept": "*/*"
+                "Accept": "*/*",
             }
-            meta = self._cache_meta.get(source_url, {})
-            if os.path.exists(local_path) and meta.get("etag"):
-                headers["If-None-Match"] = meta["etag"]
-            if os.path.exists(local_path) and meta.get("last_modified"):
-                headers["If-Modified-Since"] = meta["last_modified"]
+            with self._cache_lock:
+                meta = dict(self._cache_meta.get(source_url, {}))
+
+            if os.path.exists(local_path) and os.path.getsize(local_path) > 32:
+                if meta.get("etag"):
+                    headers["If-None-Match"] = meta["etag"]
+                if meta.get("last_modified"):
+                    headers["If-Modified-Since"] = meta["last_modified"]
 
             response = requests.get(
                 source_url,
                 headers=headers,
                 timeout=30,
-                allow_redirects=True
+                allow_redirects=True,
             )
+
             if response.status_code == 304 and os.path.exists(local_path):
                 logger.info(f"源未变化(304)，复用缓存: {source_url}")
                 return local_path
-            
-            if response.status_code == 200:
-                content = response.text
-                
-                # 检查是否是有效的m3u/txt文件
-                if not content or (
-                    not content.strip().startswith('#EXTM3U') and 
-                    not self._is_txt_channel_list(content)
-                ):
-                    logger.warning(f"无效的直播源文件: {source_url}")
-                    return None
-                
-                # 如果是txt格式但包含频道列表，转换为m3u格式
-                if not content.strip().startswith('#EXTM3U') and self._is_txt_channel_list(content):
-                    content = self._convert_txt_to_m3u(content)
-                
-                # 保存文件
-                with open(local_path, 'w', encoding='utf-8') as f:
-                    f.write(content)
-                
+
+            if response.status_code != 200:
+                logger.error(f"下载源失败: {source_url}, 状态码: {response.status_code}")
+                return self._fallback_cache(local_path, source_url, f"HTTP {response.status_code}")
+
+            # 正确处理 UTF-8 / BOM
+            response.encoding = response.apparent_encoding or "utf-8"
+            content = response.text.lstrip("\ufeff")
+            stripped = content.lstrip()
+
+            is_m3u = stripped.startswith("#EXTM3U")
+            is_txt = (not is_m3u) and self._is_txt_channel_list(content)
+
+            if not stripped or (not is_m3u and not is_txt):
+                logger.warning(f"无效的直播源文件: {source_url}")
+                return self._fallback_cache(local_path, source_url, "invalid_format")
+
+            if is_txt:
+                content = self._convert_txt_to_m3u(content)
+
+            tmp_path = local_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.replace(tmp_path, local_path)
+
+            with self._cache_lock:
                 self._cache_meta[source_url] = {
                     "etag": response.headers.get("ETag", ""),
                     "last_modified": response.headers.get("Last-Modified", ""),
                 }
-                self._save_cache_meta()
-                logger.info(f"成功下载源到: {local_path}")
-                return local_path
-            else:
-                logger.error(f"下载源失败: {source_url}, 状态码: {response.status_code}")
-                return None
+            self._save_cache_meta()
+            logger.info(f"成功下载源到: {local_path}")
+            return local_path
+
         except Exception as e:
-            logger.error(f"处理源失败: {source_url}, 错误: {str(e)}")
-            return None
-    
+            logger.error(f"处理源失败: {source_url}, 错误: {e}")
+            return self._fallback_cache(local_path, source_url, type(e).__name__)
+
     def _get_filename_from_url(self, url):
-        """从URL中获取文件名"""
+        """从 URL 生成稳定、安全的本地缓存文件名"""
         parsed = urlparse(url)
-        path = parsed.path.strip('/')
-        
-        # 提取文件名
+        path = parsed.path.strip("/")
         filename = os.path.basename(path)
-        
-        # 如果没有扩展名
-        if not filename or '.' not in filename:
-            filename = f"source_{int(time.time())}.m3u"
-            
-        # 用 URL 哈希做稳定文件名，便于条件请求命中 304
-        import hashlib
+        if not filename or "." not in filename:
+            filename = (filename or "source") + ".m3u"
+
         digest = hashlib.md5(url.encode("utf-8")).hexdigest()[:10]
-        domain = parsed.netloc.split('.')[-2] if len(parsed.netloc.split('.')) > 1 else parsed.netloc
-        domain = domain.replace('-', '_').replace('.', '_')
+        host_parts = parsed.netloc.split(".")
+        domain = host_parts[-2] if len(host_parts) > 1 else parsed.netloc
+        domain = domain.replace("-", "_").replace(".", "_")
         safe_filename = f"{domain}_{digest}_{filename}"
-        
-        # 确保文件名安全
-        import re
-        safe_filename = re.sub(r'[^\w.-]', '_', safe_filename)
-        
-        return safe_filename
-        
+        return re.sub(r"[^\w.-]", "_", safe_filename)
+
     def _is_txt_channel_list(self, content):
-        """检查内容是否为txt格式的频道列表"""
+        """检查内容是否为 TXT 格式的频道列表（支持 #genre# 分组）"""
         if not content:
             return False
-            
-        # 简单检查是否包含URL模式
-        import re
-        lines = content.strip().split('\n')
-        
-        # 检查至少有一行符合常见直播源URL模式
-        url_patterns = [r'https?://', r'rtmp://', r'rtsp://']
-        
-        for line in lines[:20]:  # 只检查前20行
-            line = line.strip()
-            if any(re.search(pattern, line) for pattern in url_patterns):
-                return True
-                
-        return False
-        
-    def _convert_txt_to_m3u(self, content):
-        """将txt格式的频道列表转换为m3u格式"""
-        lines = content.strip().split('\n')
-        m3u_content = "#EXTM3U\n"
-        
-        for line in lines:
-            line = line.strip()
+        checked = 0
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
             if not line:
                 continue
-                
-            # 检查是否为URL
-            import re
-            if re.match(r'https?://|rtmp://|rtsp://', line):
-                m3u_content += f"#EXTINF:-1,Unknown Channel\n{line}\n"
-            elif ',' in line:
-                # 可能是"频道名,URL"格式
-                parts = line.split(',', 1)
-                if len(parts) == 2 and re.match(r'https?://|rtmp://|rtsp://', parts[1].strip()):
-                    channel_name = parts[0].strip()
-                    url = parts[1].strip()
-                    m3u_content += f"#EXTINF:-1,{channel_name}\n{url}\n"
-                else:
-                    continue
-            else:
+            checked += 1
+            if "#genre#" in line:
+                return True
+            if "," in line:
+                _, rhs = line.split(",", 1)
+                if _SCHEME_RE.match(rhs.strip()):
+                    return True
+            if checked >= 60:
+                break
+        return False
+
+    def _convert_txt_to_m3u(self, content):
+        """将 TXT 频道列表转换为标准 M3U：
+        - 保留 `分组名,#genre#` 为 `group-title`
+        - 拆分 `#` / `;` 拼接的多 URL，剥离 `$线路标注`
+        - 跳过无频道名的裸 URL（避免产生 Unknown Channel）
+        """
+        out_lines = ["#EXTM3U"]
+        current_group = ""
+
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
                 continue
-        
-        return m3u_content
+
+            if ",#genre#" in line or line.endswith("#genre#"):
+                grp = line.split(",", 1)[0].strip().replace('"', "")
+                current_group = grp
+                continue
+
+            if "," not in line:
+                continue
+
+            channel_name, url_part = line.split(",", 1)
+            channel_name = channel_name.strip()
+            if not channel_name:
+                continue
+
+            urls = clean_stream_urls(url_part)
+            if not urls:
+                continue
+
+            group_attr = f' group-title="{current_group}"' if current_group else ""
+            for u in urls:
+                out_lines.append(f"#EXTINF:-1{group_attr},{channel_name}")
+                out_lines.append(u)
+
+        return "\n".join(out_lines) + "\n"
