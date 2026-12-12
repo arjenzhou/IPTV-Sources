@@ -4,7 +4,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/bin:$PWD/venv/bin:$PATH"
 export TZ=Asia/Shanghai
-mkdir -p data/output/snapshots data/sources logs
+mkdir -p data/output/snapshots data/sources data/epg_cache logs
 
 # 清理 14 天未更新的过期源文件缓存与 7 天前产物快照
 find data/sources -type f -mtime +14 -delete 2>/dev/null || true
@@ -17,7 +17,7 @@ fi
 
 echo "=== start $(date '+%F %T') ===" >> logs/run.log
 ( flock -n 9 || { echo "another instance running, skip" >> logs/run.log; exit 0; }
-  python3 main.py --no-epg >> logs/run.log 2>&1
+  python3 main.py "$@" >> logs/run.log 2>&1
   rc=$?
   if [ "$rc" -eq 0 ] && [ -s data/output/iptv_collection.m3u ]; then
     cp -f data/output/iptv_collection.m3u "data/output/snapshots/iptv_$(date '+%F_%H%M').m3u"

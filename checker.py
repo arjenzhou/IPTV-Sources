@@ -128,10 +128,11 @@ def _parse_fps(rate_str):
 
 
 class IPTVSourceChecker:
-    def __init__(self, config, state=None, round_no=0):
+    def __init__(self, config, state=None, round_no=0, max_sources_fn=None):
         self.config = config
         self.state = state if state is not None else {}
         self.round = round_no
+        self.max_sources_fn = max_sources_fn
         self.ffmpeg = config.get("ffmpeg_bin", "ffmpeg")
         self.ffprobe = config.get("ffprobe_bin", "ffprobe")
         self.user_agent = config.get(
@@ -516,7 +517,7 @@ class IPTVSourceChecker:
         """与 main.py 一致的候选排序键：延迟达标 > 有音轨 > 分辨率档位 > 历史稳定 > 码率 > 延迟"""
         lat = item["latency"]
         q = item.get("quality") or {}
-        thr = float(self.config.get("latency_threshold", 4.0))
+        thr = float(self.config.get("latency_threshold", 3.0))
         h = int(q.get("height", 0))
         if h >= 2160:
             res_tier = 0
@@ -647,7 +648,13 @@ class IPTVSourceChecker:
                     u = it["url"]
                     if u in verified_urls and verified_urls[u][0]:
                         good_hosts.add(_hostname(u) or u)
-                need = self.max_sources - len(good_hosts)
+                ch_info = channel_urls_to_test[channel_id][0]
+                target_sources = (
+                    int(self.max_sources_fn(ch_info))
+                    if self.max_sources_fn is not None
+                    else self.max_sources
+                )
+                need = target_sources - len(good_hosts)
                 if need <= 0:
                     continue
                 picked_hosts = set(good_hosts)

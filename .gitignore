@@ -2,6 +2,7 @@ run.log
 *.log
 *.bak*
 data/sources/
+data/epg_cache/
 FETCH_HEAD
 
 # 生成物，不入库

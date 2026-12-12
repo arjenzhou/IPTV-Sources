@@ -18,6 +18,11 @@ logger = logging.getLogger("IPTV-Collector")
 
 _SCHEME_RE = re.compile(r"^(https?|rtmps?|rtsp)://", re.IGNORECASE)
 _MULTI_URL_SPLIT_RE = re.compile(r"(?:#|;)(?=(?:https?|rtmps?|rtsp)://)", re.IGNORECASE)
+_TRANSIENT_ERRORS = (
+    requests.exceptions.SSLError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+)
 
 
 def clean_stream_urls(raw_url):
@@ -132,15 +137,44 @@ class IPTVSourceCollector:
                 if meta.get("last_modified"):
                     headers["If-Modified-Since"] = meta["last_modified"]
 
-            response = requests.get(
-                source_url,
-                headers=headers,
-                timeout=30,
-                allow_redirects=True,
-            )
+            max_retries = max(0, int(self.config.get("download_retries", 2)))
+            retry_backoff = float(self.config.get("download_retry_backoff", 1.5))
+            response = None
+            last_err = None
+            for attempt in range(max_retries + 1):
+                try:
+                    response = requests.get(
+                        source_url,
+                        headers=headers,
+                        timeout=30,
+                        allow_redirects=True,
+                    )
+                    last_err = None
+                    break
+                except _TRANSIENT_ERRORS as e:
+                    last_err = e
+                    if attempt < max_retries:
+                        delay = retry_backoff * (attempt + 1)
+                        logger.warning(
+                            f"下载源瞬时异常({type(e).__name__})，{delay:.1f}s 后第 {attempt + 1}/{max_retries} 次重试: {source_url}"
+                        )
+                        time.sleep(delay)
+                    else:
+                        logger.error(f"下载源重试耗尽({type(e).__name__}): {source_url}, 错误: {e}")
+
+            if last_err is not None or response is None:
+                return self._fallback_cache(
+                    local_path,
+                    source_url,
+                    type(last_err).__name__ if last_err is not None else "request_failed",
+                )
 
             if response.status_code == 304 and os.path.exists(local_path):
-                logger.info(f"源未变化(304)，复用缓存: {source_url}")
+                try:
+                    os.utime(local_path, None)
+                except OSError as e:
+                    logger.warning(f"刷新 304 缓存 mtime 失败: {local_path}, 错误: {e}")
+                logger.info(f"源未变化(304)，复用缓存并刷新 mtime: {source_url}")
                 return local_path
 
             if response.status_code != 200:
