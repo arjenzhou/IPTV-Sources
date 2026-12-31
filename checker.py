@@ -25,6 +25,24 @@ from tqdm import tqdm
 
 logger = logging.getLogger("IPTV-Checker")
 
+
+def _parse_pdt(value):
+    """解析 HLS #EXT-X-PROGRAM-DATE-TIME，返回 Unix 时间戳；失败返回 None。"""
+    import datetime
+    s = (value or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})([+-]\d{2}):?(\d{2})", s)
+    if m:
+        s = f"{m.group(1)}T{m.group(2)}{m.group(3)}:{m.group(4)}"
+    try:
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
 # 明确的点播/静态文件后缀
 _VOD_EXTENSIONS = (
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".wmv",
@@ -345,6 +363,12 @@ class IPTVSourceChecker:
         if "#extm3u" in low or "#ext-x-" in low:
             if "#ext-x-endlist" in low:
                 return False, "", "vod_endlist"
+            # 旧直播录像（m3u8 带过期 PROGRAM-DATE-TIME）
+            m = re.search(r"#EXT-X-PROGRAM-DATE-TIME:(\S+)", text)
+            if m:
+                pdt = _parse_pdt(m.group(1))
+                if pdt is not None and time.time() - pdt > self.config.get("stale_live_max_age", 86400):
+                    return False, "", "stale_live_pdt"
             if self.config.get("deep_precheck", False):
                 ok_seg, seg_reason = self._probe_segment(url, text)
                 if not ok_seg:

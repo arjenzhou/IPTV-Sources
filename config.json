@@ -344,5 +344,6 @@
   "force_retest_days": 7,
   "ffmpeg_bin": "ffmpeg",
   "ffprobe_bin": "ffprobe",
-  "deep_precheck": false
+  "deep_precheck": false,
+  "stale_live_max_age": 86400
 }
